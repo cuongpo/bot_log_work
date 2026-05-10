@@ -1,6 +1,7 @@
 import os
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone, timedelta
 
 from dotenv import load_dotenv
@@ -31,7 +32,24 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-notion = Client(auth=NOTION_API_KEY)
+notion = Client(auth=NOTION_API_KEY, timeout_ms=60_000)
+
+
+def _notion_call(fn, *args, retries=3, **kwargs):
+    """Call a Notion SDK function with exponential-backoff retry on transient errors."""
+    for attempt in range(retries):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            status = getattr(e, "status", None) or getattr(e, "code", None)
+            # Don't retry auth/not-found errors
+            if status in (400, 401, 403, 404):
+                raise
+            if attempt == retries - 1:
+                raise
+            wait = 2 ** attempt  # 1s, 2s, 4s
+            logger.warning("Notion call failed (attempt %d/%d), retrying in %ds: %s", attempt + 1, retries, wait, e)
+            time.sleep(wait)
 
 # State
 last_answer: str | None = None
@@ -54,13 +72,10 @@ def seconds_until_next_interval() -> float:
 def get_all_entries() -> list[dict]:
     """Fetch all rows from the Notion database."""
     entries = []
-    result = notion.databases.query(database_id=NOTION_PAGE_ID)
+    result = _notion_call(notion.databases.query, database_id=NOTION_PAGE_ID)
     entries.extend(result["results"])
     while result.get("has_more"):
-        result = notion.databases.query(
-            database_id=NOTION_PAGE_ID,
-            start_cursor=result["next_cursor"],
-        )
+        result = _notion_call(notion.databases.query, database_id=NOTION_PAGE_ID, start_cursor=result["next_cursor"])
         entries.extend(result["results"])
     return entries
 
@@ -83,40 +98,34 @@ def daily_summary_and_clear() -> str:
     today_str = yesterday.strftime("%Y-%m-%d")
     try:
         # Find today's row
-        query = notion.databases.query(
-            database_id=NOTION_DAILY_DB,
-            filter={"property": "Date", "date": {"equals": today_str}},
-        )
+        query = _notion_call(notion.databases.query, database_id=NOTION_DAILY_DB, filter={"property": "Date", "date": {"equals": today_str}})
         props = {
             "Name": {"title": [{"text": {"content": str(count)}}]},
             "num": {"number": count},
         }
         if query["results"]:
-            notion.pages.update(page_id=query["results"][0]["id"], properties=props)
+            _notion_call(notion.pages.update, page_id=query["results"][0]["id"], properties=props)
         else:
             props["Date"] = {"date": {"start": today_str}}
-            notion.pages.create(parent={"database_id": NOTION_DAILY_DB}, properties=props)
+            _notion_call(notion.pages.create, parent={"database_id": NOTION_DAILY_DB}, properties=props)
     except Exception as e:
         logger.error("Failed to update daily DB: %s", e)
 
     # Delete all rows
     for page in entries:
-        notion.pages.update(page_id=page["id"], archived=True)
+        _notion_call(notion.pages.update, page_id=page["id"], archived=True)
 
     return summary
 
 
 def log_to_notion(time_str: str, activity: str) -> None:
     """Create a new row in the Notion database with Time and Activity."""
-    notion.pages.create(
+    _notion_call(
+        notion.pages.create,
         parent={"database_id": NOTION_PAGE_ID},
         properties={
-            "Time": {
-                "title": [{"text": {"content": time_str}}]
-            },
-            "Activity": {
-                "rich_text": [{"text": {"content": activity}}]
-            },
+            "Time": {"title": [{"text": {"content": time_str}}]},
+            "Activity": {"rich_text": [{"text": {"content": activity}}]},
         },
     )
     logger.info("Logged to Notion: %s — %s", time_str, activity)
@@ -157,7 +166,7 @@ async def handle_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def daily_reset(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Run at 00:15 — send summary and clear all rows."""
     try:
-        summary = daily_summary_and_clear()
+        summary = await asyncio.to_thread(daily_summary_and_clear)
         await context.bot.send_message(chat_id=CHAT_ID, text=summary)
         logger.info("Daily summary sent and database cleared.")
     except Exception as e:
